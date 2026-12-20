@@ -9,11 +9,9 @@ MEMORY
 SECTIONS
 {
     .text : {
-        *(.text.main)
-        *(.text)
-        *(.text.*)
-        *(.rodata)
-        *(.rodata.*)
+        *(.text.entry)
+        *(.text*)
+        *(.rodata*)
     } > ram
 
     .data : {

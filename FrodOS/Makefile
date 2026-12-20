@@ -16,8 +16,9 @@ SDK_DIR = ./frodos-sdk
 # Bounded capacity increased to 128 MB (128 * 1024 * 1024) to match USER_MAX_IMAGE in kernel.c
 USER_MAX = 134217728
 
-OBJS = boot.o kernel.o video.o gdt.o idt.o pmm.o frodfs.o \
-       speaker.o timer.o keyboard.o user_jump.o paging.o
+OBJS = boot.o kernel.o fb.o gdt.o idt.o pmm.o frodfs.o \
+       speaker.o timer.o keyboard.o user_jump.o paging.o \
+       mouse.o
 
 # 2. Default target
 all: FrodOS.iso
@@ -52,8 +53,13 @@ shell.bin: shell.elf
 
 # 5. RAMFS archive
 # Automatically bundles your new structured application modules into your boot disk archive
+.PHONY: build_sdk
+build_sdk:
+	$(MAKE) -C $(SDK_DIR)
+
+# Bundles shell.bin and every compiled .fxe binary from the SDK
 ramfs.tar: shell.bin
-	tar --format=ustar -cf $@ shell.bin -C $(SDK_DIR)/sys_binaries matrix.fxe
+	tar --format=ustar -cf $@ shell.bin -C $(SDK_DIR)/sys_binaries .
 
 # 6. ISO
 FrodOS.iso: kernel.bin ramfs.tar
@@ -74,7 +80,8 @@ disk.img:
 
 # 8. Run in QEMU: Added memory allocation mapping flags (-m 256M)
 run: FrodOS.iso disk.img
-	qemu-system-i386 -m 256M -cdrom FrodOS.iso -hda disk.img -boot d
+	qemu-system-i386 -m 256M -cdrom FrodOS.iso -hda disk.img -boot d -audiodev pa,id=snd0 -machine pcspk-audiodev=snd0 -boot d -d int,cpu_reset -no-reboot
+
 
 clean:
 	rm -f *.o *.d kernel.bin shell.elf shell.bin ramfs.tar FrodOS.iso

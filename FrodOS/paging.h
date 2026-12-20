@@ -17,6 +17,8 @@
 
 void init_paging(void);
 void map_page(uint32_t virtual_addr, uint32_t physical_addr, uint32_t flags);
+void unmap_page(uint32_t virtual_addr);
+uint32_t get_physical_addr(uint32_t virtual_addr);
 void switch_page_directory(uint32_t* directory);
 
 #endif

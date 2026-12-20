@@ -1,3 +1,4 @@
+// idt.c
 #include "shell.h"
 #include "io.h"        // Uses your standard centralized I/O assembly routines
 
@@ -23,7 +24,9 @@ extern void idt_load(void);
 extern void exception13_handler(void); // General Protection Fault (Vector 13)
 extern void irq0_handler(void);        // System Timer Clock Ticker (Vector 32)
 extern void irq1_handler(void);        // System Keyboard Driver    (Vector 33)
+extern void irq12_handler(void);       // PS/2 Mouse Driver         (Vector 44)
 extern void syscall_asm_handler(void); // Assembly handler for INT 0x80 Syscalls
+extern void exception14_handler(void);
 
 void idt_set_gate(unsigned char num, unsigned long base, unsigned short sel, unsigned char flags) {
     idt[num].base_low = (base & 0xFFFF);
@@ -48,17 +51,20 @@ void idt_install(void) {
     outb(0x21, 0x04); outb(0xA1, 0x02);
     outb(0x21, 0x01); outb(0xA1, 0x01);
 
-    // 3. Robust PIC Mask Adjustment: Enable BOTH Timer (Bit 0) and Keyboard (Bit 1)
-    // Binary: 11111100 -> Hex: 0xFC (0 means unmasked/active, 1 means masked/ignored)
-    outb(0x21, 0xFC);
-    outb(0xA1, 0xFF); // Disable all legacy slave PIC channels securely
+    // 3. Robust PIC Mask Adjustment: Enable Timer (Bit 0), Keyboard (Bit 1), and Cascade IRQ2 (Bit 2)
+    // Binary: 11111000 -> Hex: 0xF8
+    outb(0x21, 0xF8);
+    // Enable IRQ12 (Bit 4 on Slave PIC -> 11101111 = 0xEF)
+    outb(0xA1, 0xEF);
 
     // 4. Register CPU Core Fault Trap Exception Barriers
     idt_set_gate(13, (unsigned int)exception13_handler, 0x08, 0x8E);
+    idt_set_gate(14, (unsigned int)exception14_handler, 0x08, 0x8E);
 
     // 5. Register Asynchronous Hardware Intercept Vectors
-    idt_set_gate(32, (unsigned int)irq0_handler, 0x08, 0x8E); // Vector 32 = PIT Timer (IRQ 0)
-    idt_set_gate(33, (unsigned int)irq1_handler, 0x08, 0x8E); // Vector 33 = Keyboard  (IRQ 1)
+    idt_set_gate(32, (unsigned int)irq0_handler, 0x08, 0x8E);  // Vector 32 = PIT Timer (IRQ 0)
+    idt_set_gate(33, (unsigned int)irq1_handler, 0x08, 0x8E);  // Vector 33 = Keyboard  (IRQ 1)
+    idt_set_gate(44, (unsigned int)irq12_handler, 0x08, 0x8E); // Vector 44 = Mouse     (IRQ 12)
 
     // 6. Register the Software Interrupt System Call Gate (Vector 0x80)
     // 0xEE sets Privilege Level 3, allowing Ring 3 software to call this gate.
@@ -66,7 +72,4 @@ void idt_install(void) {
 
     // 7. Safely load the IDT CPU register barrier boundaries
     idt_load();
-
-    // Note: The early "sti" trigger is intentionally removed here!
-    // This allows your main kernel loop to finish boot setup prior to firing clock ticks.
 }

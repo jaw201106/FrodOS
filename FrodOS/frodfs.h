@@ -5,7 +5,7 @@
 
 #define FS_MAX_FILES   32
 #define FS_MAX_NAME    32
-#define FS_MAX_SIZE    4096   // 4KB maximum per file for simple flat buffers
+#define FS_MAX_SIZE    65536
 
 typedef struct {
     char name[FS_MAX_NAME];

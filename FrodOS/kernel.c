@@ -6,6 +6,7 @@
 #include "frodfs.h"
 #include "paging.h"
 #include "fxe.h"
+#include "mouse.h"
 
 typedef __SIZE_TYPE__ size_t;
 
@@ -21,6 +22,7 @@ typedef __SIZE_TYPE__ size_t;
 #define USER_STR_MAX         256
 
 #define TAR_BLOCK            512u
+#define USER_LIMIT           0x8000000u
 
 /* ---------- types ---------- */
 
@@ -64,12 +66,60 @@ struct __attribute__((packed)) multiboot_info {
     uint32_t elf_sec_table[4];
     uint32_t mmap_length;
     uint32_t mmap_addr;
+
+    uint32_t drives_length;
+    uint32_t drives_addr;
+    uint32_t config_table;
+    uint32_t boot_loader_name;
+    uint32_t apm_table;
+    uint32_t vbe_control_info;
+    uint32_t vbe_mode_info;
+    uint16_t vbe_mode;
+    uint16_t vbe_interface_seg;
+    uint16_t vbe_interface_off;
+    uint16_t vbe_interface_len;
+
+    uint64_t framebuffer_addr;
+    uint32_t framebuffer_pitch;
+    uint32_t framebuffer_width;
+    uint32_t framebuffer_height;
+    uint8_t  framebuffer_bpp;
+    uint8_t  framebuffer_type;
 };
 
 // Layout produced by pushad
 typedef struct {
-    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax;
+    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax; // pushed by pushad
+    uint32_t gs, fs, es, ds;                         // pushed by syscall_asm_handler
+    uint32_t eip, cs, eflags, user_esp, user_ss;     // pushed by CPU on int 0x80
 } __attribute__((packed)) syscall_regs_t;
+
+
+// helper for active app allocation and freeing the sticky RAM on exit or the next exec call
+static uint32_t active_app_base  = 0;
+static uint32_t active_app_pages = 0;
+static uint32_t active_stk_base  = 0;
+static uint32_t active_stk_pages = 0;
+
+static void cleanup_active_app(void) {
+    for (uint32_t i = 0; i < active_app_pages; i++) {
+        uint32_t v_addr = active_app_base + (i * PAGE_SIZE);
+        uint32_t p_addr = get_physical_addr(v_addr);
+        if (p_addr) pmm_free_pages((void*)p_addr, 1);
+        unmap_page(v_addr);
+    }
+
+    for (uint32_t i = 0; i < active_stk_pages; i++) {
+        uint32_t v_addr = active_stk_base + (i * PAGE_SIZE);
+        uint32_t p_addr = get_physical_addr(v_addr);
+        if (p_addr) pmm_free_pages((void*)p_addr, 1);
+        unmap_page(v_addr);
+    }
+
+    active_app_pages = 0;
+    active_stk_pages = 0;
+}
+
 
 /* ---------- external symbols & cleanly placed prototypes ---------- */
 
@@ -101,7 +151,7 @@ static void panic(const char* msg) {
 }
 
 static int ramfs_strcmp(const char* a, const char* b) {
-    while (*a && *a == *b) { a++; b++; }
+    while (*a && *a == *b) { a++; b++; } //Making sure things are the same
     return *(const unsigned char*)a - *(const unsigned char*)b;
 }
 
@@ -162,8 +212,14 @@ void* ramfs_read(const char* filename, size_t* out_size) {
 
 /* ---------- user pointer helpers ---------- */
 
+static int user_buf_ok(uint32_t addr, uint32_t len) {
+    if (addr < USER_BASE || addr >= USER_LIMIT) return 0;
+    if (len > 0 && (addr + len < addr || addr + len > USER_LIMIT)) return 0;
+    return 1;
+}
+
 static int user_ptr_ok(uint32_t addr) {
-    return addr >= USER_BASE;       // keeps NULL and kernel addresses out
+    return user_buf_ok(addr, 1);
 }
 
 /* ---------- syscalls ---------- */
@@ -173,6 +229,9 @@ void syscall_handler_main(syscall_regs_t* regs) {
     uint32_t val = regs->ebx;
 
     // Existing system structures (clipping case 1-8 for space visibility)
+
+    regs->eax = (uint32_t)-1;
+
     switch (num) {
         case 1: if (user_ptr_ok(val)) kprint((const char*)val); break;
         case 2: __asm__ volatile ("sti; hlt"); break;
@@ -229,83 +288,116 @@ void syscall_handler_main(syscall_regs_t* regs) {
             }
             break;
 
-        default:
-            kprint("\nWarning: invalid syscall requested by user mode.\n");
-            break;
-
-        case 20: // Exec Call -> ebx = char* filename string
+        case 20: // Exec Call
             if (user_ptr_ok(val)) {
                 const char* app_name = (const char*)val;
-
-                // 1. Allocate a clean, zeroed stack frame buffer to hold the file contents
-                uint8_t file_buf[4096];
+                static uint8_t file_buf[65536]; // Static avoids blowing up the kernel stack!
                 uint32_t file_size = 0;
 
-                // Clear the buffer to prevent dirty memory reads
-                for (int i = 0; i < 4096; i++) file_buf[i] = 0;
-
-                // 2. Read the file out of FrodFS. Request up to 4096 bytes directly.
-                int lookup = frodfs_read(app_name, file_buf, 4096, &file_size);
-
-                // If the file cannot be found or is smaller than our custom header structure, fail gracefully
-                if (lookup < 0 || file_size < sizeof(fxe_header_t)) {
-                    regs->eax = -2; // File missing or corrupt
-                    break;
-                }
-
-                // 3. Map a pointer to parse the structured FXE header layout definitions
-                fxe_header_t* header = (fxe_header_t*)file_buf;
-
-                // 4. Verify our custom magic identifier tag bytes safely using direct array index checks
-                if (header->magic[0] != FXE_MAGIC_0 || header->magic[1] != FXE_MAGIC_1 ||
-                    header->magic[2] != FXE_MAGIC_2 || header->magic[3] != FXE_MAGIC_3) {
-                    kprint("Exec Error: Invalid FXE binary execution signature.\n");
-                regs->eax = -4; // Invalid format error
+                if (frodfs_read(app_name, file_buf, sizeof(file_buf), &file_size) < 0 ||
+                    file_size < sizeof(fxe_header_t)) {
+                    regs->eax = (uint32_t)-2;
                 break;
                     }
 
-                    // 5. Dynamic Memory Mapping via Header Metadata
-                    uint32_t app_virtual_base = header->entry_point; // Mapped cleanly at 0x6000000
-                    uint32_t total_memory_needed = header->text_size + header->data_size + header->bss_size;
-                    uint32_t app_pages = (total_memory_needed + 4095) / 4096;
+                    fxe_header_t* header = (fxe_header_t*)file_buf;
+                    if (header->magic[0] != FXE_MAGIC_0 || header->magic[1] != FXE_MAGIC_1 ||
+                        header->magic[2] != FXE_MAGIC_2 || header->magic[3] != FXE_MAGIC_3) {
+                        regs->eax = (uint32_t)-4;
+                    break;
+                        }
 
-                    // Map Code, Data, and BSS pages dynamically based on what the program needs
-                    for (uint32_t i = 0; i < app_pages; i++) {
-                        uint32_t v_addr = app_virtual_base + (i * 4096);
-                        uint32_t p_frame = (uint32_t)pmm_alloc_pages(1);
-                        if (!p_frame) panic("OOM allocating space for custom FXE image segments.");
-                        map_page(v_addr, p_frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-                    }
+                        // Free any previously running app before mapping the new one
+                        cleanup_active_app();
 
-                    // 6. Map the Stack explicitly based on how much RAM the program requested
-                    uint32_t stack_virtual_base = 0x7000000; // Isolated stack zone far away
-                    uint32_t stack_pages = (header->stack_size + 4095) / 4096;
-                    for (uint32_t i = 0; i < stack_pages; i++) {
-                        uint32_t v_addr = stack_virtual_base + (i * 4096);
-                        uint32_t p_frame = (uint32_t)pmm_alloc_pages(1);
-                        if (!p_frame) panic("OOM allocating app stack pages.");
-                        map_page(v_addr, p_frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-                    }
+                        // Map code/data/bss
+                        active_app_base  = header->entry_point;
+                        active_app_pages = (header->text_size + header->data_size + header->bss_size + 4095) / 4096;
+                        for (uint32_t i = 0; i < active_app_pages; i++) {
+                            uint32_t p_frame = (uint32_t)pmm_alloc_pages(1);
+                            if (!p_frame) panic("OOM allocating FXE segments.");
+                            map_page(active_app_base + (i * 4096), p_frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+                        }
 
-                    // 7. Copy only the raw machine code payload (skipping past the header bytes) into 0x6000000
-                    uint32_t payload_size = file_size - sizeof(fxe_header_t);
-                    kernel_memmove((void*)app_virtual_base, file_buf + sizeof(fxe_header_t), payload_size);
+                        // Map stack
+                        active_stk_base  = 0x7000000;
+                        active_stk_pages = (header->stack_size + 4095) / 4096;
+                        for (uint32_t i = 0; i < active_stk_pages; i++) {
+                            uint32_t p_frame = (uint32_t)pmm_alloc_pages(1);
+                            if (!p_frame) panic("OOM allocating app stack.");
+                            map_page(active_stk_base + (i * 4096), p_frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+                        }
+                        uint32_t payload_size = file_size - sizeof(fxe_header_t);
+                        kernel_memmove((void*)active_app_base, file_buf + sizeof(fxe_header_t), payload_size);
 
-                    kprint("FrodFS: Structured FXE verified. Executing program block...\n");
+                        // --- REPLACE YOUR OLD regs->eip / regs->user_esp / regs->eax LINES WITH THIS ---
+                        uint32_t stack_top = active_stk_base + (active_stk_pages * 4096);
+                        uint32_t* initial_frame = (uint32_t*)(stack_top - 16);
+                        initial_frame[0] = 0; // fake return address
+                        initial_frame[1] = 0; // argc = 0
+                        initial_frame[2] = 0; // argv = NULL
+                        initial_frame[3] = 0;
 
-                    // 8. Pass control over to the Ring 3 application entry point!
-                    jump_to_user_mode(header->entry_point);
-
-                    regs->eax = 0;
-            } else { regs->eax = -1; }
+                        regs->eip      = header->entry_point;
+                        regs->user_esp = stack_top - 16;
+                        regs->eax      = 0;
+            }
             break;
 
         case 21: // Exit Call -> Terminate active execution space and drop back to shell prompt
             kprint("\nFrodFS: Application terminated cleanly. Returning to user shell...\n");
+            cleanup_active_app();
+            regs->eip      = USER_BASE;
+            regs->user_esp = 0x300000; // Matches your shell's exact stack top!
+            regs->eax      = 0;
+            break;
+//Graphical stufffff
+        case 30: // Fill Rectangle -> ebx = sys_rect_t*
+            if (user_buf_ok(val, sizeof(sys_rect_t))) {
+                sys_rect_t* r = (sys_rect_t*)val;
+                fb_fill_rect(r->x, r->y, r->w, r->h, r->color);
+                regs->eax = 0;
+            }
+            break;
 
-                // Re-invoke your baseline userland launcher to spin up a clean prompt instance
-        launch_userland();
-        break;
+        case 31: // Draw Text -> ebx = sys_text_t*
+            if (user_buf_ok(val, sizeof(sys_text_t))) {
+                sys_text_t* t = (sys_text_t*)val;
+                if (user_ptr_ok((uint32_t)t->str)) {
+                    fb_draw_text_at(t->str, t->x, t->y, t->fg, t->bg);
+                    regs->eax = 0;
+                }
+            }
+            break;
+
+        case 32: // Blit Pixel Buffer -> ebx = sys_blit_t*
+            if (user_buf_ok(val, sizeof(sys_blit_t))) {
+                sys_blit_t* b = (sys_blit_t*)val;
+                uint32_t bytes = b->w * b->h * 4;
+                if (b->w > 0 && b->h > 0 && user_buf_ok((uint32_t)b->pixels, bytes)) {
+                    fb_blit(b->pixels, b->x, b->y, b->w, b->h);
+                    regs->eax = 0;
+                }
+            }
+            break;
+
+        case 33: // Get Mouse State -> ebx = mouse_state_t*
+            if (user_buf_ok(val, sizeof(mouse_state_t))) {
+                mouse_get_state((mouse_state_t*)val);
+                regs->eax = 0;
+            }
+            break;
+
+        case 34: // Get Screen Resolution -> ebx = uint32_t[2]
+            if (user_buf_ok(val, sizeof(uint32_t) * 2)) {
+                uint32_t* dims = (uint32_t*)val;
+                fb_get_info(&dims[0], &dims[1]);
+                regs->eax = 0;
+            }
+            break;
+        default:
+            kprint("\nWarning: invalid syscall requested by user mode.\n");
+            break;
     }
 }
 
@@ -325,6 +417,42 @@ void gpf_handler_main(uint32_t err, uint32_t eip, uint32_t cs) {
     kprint("Error code: "); kprint_hex32(err);
     kprint("\nEIP: ");      kprint_hex32(eip);
     kprint("\nCS: ");       kprint_hex32(cs);
+    kprint("\n");
+    halt_forever();
+}
+
+typedef struct {
+    uint32_t err, eip, cs, eflags, user_esp, user_ss;
+} __attribute__((packed)) fault_frame_t;
+
+void pf_handler_main(fault_frame_t* frame) {
+    uint32_t cr2;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+
+    // If the fault happened in Ring 3 (User Mode), kill just the app and return to the shell!
+    if ((frame->cs & 0x3) == 3) {
+        kprint("\n[Segmentation Fault] App crashed at EIP=");
+        kprint_hex32(frame->eip);
+        kprint(" accessing CR2=");
+        kprint_hex32(cr2);
+        kprint("\nTerminating app and returning to shell...\n");
+
+        nosound(); // Stop speaker in case it was mid-beep
+        cleanup_active_app();
+
+        // Rewrite the return frame to jump straight back to shell.bin
+        frame->eip      = USER_BASE; // 0x200000
+        frame->user_esp = 0x300000;  // Shell stack top
+        return;
+    }
+
+    // Otherwise, it was a Ring 0 kernel bug -> full Kernel Panic
+    __asm__ volatile ("cli");
+    kprint("\n!!! KERNEL PANIC: PAGE FAULT (CPU TRAP 14) !!!\n");
+    kprint("Fault Addr (CR2): "); kprint_hex32(cr2);
+    kprint("\nError code: ");       kprint_hex32(frame->err);
+    kprint("\nEIP: ");              kprint_hex32(frame->eip);
+    kprint("\nCS: ");               kprint_hex32(frame->cs);
     kprint("\n");
     halt_forever();
 }
@@ -377,21 +505,31 @@ static void launch_userland(void) {
 
     kprint("Mapping virtual isolation memory windows for userland image...\n");
 
-    // Calculate how many 4KB pages your shell binary needs
+    // 1. Map shell.bin code/data at USER_BASE (0x200000)
     uint32_t num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-
     for (uint32_t i = 0; i < num_pages; i++) {
         uint32_t virtual_page = USER_BASE + (i * PAGE_SIZE);
-
-        // CHANGED: Use pmm_alloc_pages(1) to allocate 1 physical page frame
         uint32_t physical_frame = (uint32_t)pmm_alloc_pages(1);
 
         if (!physical_frame) {
             panic("OOM: Out of physical memory frames for shell allocation!");
         }
 
-        // Map the page into the user-space page directory
         map_page(virtual_page, physical_frame, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
+    }
+
+    // 2. Map 4 pages (16KB) for the shell's Ring 3 stack ending at 0x300000
+    uint32_t shell_stack_top = 0x300000;
+    uint32_t shell_stack_pages = 4;
+    for (uint32_t i = 1; i <= shell_stack_pages; i++) {
+        uint32_t stack_vaddr = shell_stack_top - (i * PAGE_SIZE);
+        uint32_t stack_phys  = (uint32_t)pmm_alloc_pages(1);
+
+        if (!stack_phys) {
+            panic("OOM allocating shell user stack!");
+        }
+
+        map_page(stack_vaddr, stack_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
     }
 
     kprint("Copying application instructions safely into mapped pages...\n");
@@ -418,6 +556,26 @@ void kernel_main(void* mboot_ptr, unsigned int magic) {
 
     find_ramfs(mbi);
     init_memory(mbi);
+    init_paging();
+
+    if (mbi->flags & MB_FLAG_MEM) {
+        uint32_t fb_phys = (uint32_t)mbi->framebuffer_addr;
+        uint32_t fb_size = mbi->framebuffer_pitch * mbi->framebuffer_height;
+        uint32_t pages   = (fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        for (uint32_t i = 0; i < pages; i++) {
+            uint32_t addr = fb_phys + (i * PAGE_SIZE);
+            map_page(addr, addr, PAGE_PRESENT | PAGE_WRITE);
+        }
+
+        fb_init(fb_phys, mbi->framebuffer_width, mbi->framebuffer_height,
+                mbi->framebuffer_pitch, mbi->framebuffer_bpp);
+    }
+
+    uint32_t scr_w = 1024, scr_h = 768;
+    fb_get_info(&scr_w, &scr_h);
+    keyboard_init();
+    mouse_init(scr_w, scr_h);
 
     kprint("Initializing system timer (100Hz)...\n");
     timer_init();

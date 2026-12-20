@@ -1,5 +1,5 @@
 #include "paging.h"
-#include "pmm.h" // Assumes pmm_alloc_block() or equivalent returns a free 4KB physical page frame
+#include "pmm.h"
 #include "shell.h"
 
 // Statically align our core kernel page directory to a 4KB boundary
@@ -12,23 +12,69 @@ void map_page(uint32_t virtual_addr, uint32_t physical_addr, uint32_t flags) {
     uint32_t dir_index = virtual_addr >> 22;
     uint32_t table_index = (virtual_addr >> 12) & 0x3FF;
 
-    // Check if the page table for this directory index already exists
+    // If the page table for this 4MB region doesn't exist yet, allocate one!
     if (!(kernel_page_directory[dir_index] & PAGE_PRESENT)) {
-        // Allocate a blank page frame via your PMM for the new page table
-        // For bootstrapping, we are using pre-allocated low memory pools
-        kprint("Paging Error: Dynamic table mapping requested but allocation unhandled.\n");
-        return;
+        uint32_t new_table_phys = (uint32_t)pmm_alloc_pages(1);
+        if (!new_table_phys) {
+            kprint("Paging Error: OOM allocating new page table!\n");
+            return;
+        }
+
+        // Zero out the new page table (works because PMM frames are in identity-mapped low RAM,
+        // or make sure PMM hands out frames below 12MB for page tables)
+        uint32_t* new_table = (uint32_t*)new_table_phys;
+        for (int i = 0; i < ENTRIES_PER_TABLE; i++) {
+            new_table[i] = 0;
+        }
+
+        // Attach it to the page directory with user + write permissions
+        kernel_page_directory[dir_index] = (new_table_phys & ~0xFFF) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
     }
 
     // Extract the physical page table pointer address (masking away flag bits)
     uint32_t* table = (uint32_t*)(kernel_page_directory[dir_index] & ~0xFFF);
     table[table_index] = (physical_addr & ~0xFFF) | flags;
+
+    // Flush TLB for this virtual address so the CPU sees the new mapping immediately
+    __asm__ volatile ("invlpg (%0)" : : "r"(virtual_addr) : "memory");
+}
+
+void unmap_page(uint32_t virtual_addr) {
+    uint32_t dir_index = virtual_addr >> 22;
+    uint32_t table_index = (virtual_addr >> 12) & 0x3FF;
+
+    if (!(kernel_page_directory[dir_index] & PAGE_PRESENT)) {
+        return;
+    }
+
+    uint32_t* table = (uint32_t*)(kernel_page_directory[dir_index] & ~0xFFF);
+    table[table_index] = 0;
+
+    // Flush TLB so the CPU doesn't keep using the stale cached page
+    __asm__ volatile ("invlpg (%0)" : : "r"(virtual_addr) : "memory");
+}
+
+uint32_t get_physical_addr(uint32_t virtual_addr) {
+    uint32_t dir_index = virtual_addr >> 22;
+    uint32_t table_index = (virtual_addr >> 12) & 0x3FF;
+
+    if (!(kernel_page_directory[dir_index] & PAGE_PRESENT)) {
+        return 0;
+    }
+
+    uint32_t* table = (uint32_t*)(kernel_page_directory[dir_index] & ~0xFFF);
+    if (!(table[table_index] & PAGE_PRESENT)) {
+        return 0;
+    }
+
+    // Return clean 4KB-aligned physical frame address
+    return table[table_index] & ~0xFFF;
 }
 
 void init_paging(void) {
     // 1. Clear out the page directory
     for (int i = 0; i < ENTRIES_PER_TABLE; i++) {
-        kernel_page_directory[i] = 0 | PAGE_WRITE; // Supervisor, read/write, not present
+        kernel_page_directory[i] = 0 | PAGE_WRITE;
     }
 
     // 2. Clear out our early low page tables
@@ -38,14 +84,13 @@ void init_paging(void) {
         }
     }
 
-    // 3. Connect low tables to the directory
-    // Maps the first 12MB of RAM (0x0 to 0xC00000) to keep kernel space intact
+    // 3. Connect low tables to the directory (Maps first 12MB: 0x0 to 0xBFFFFF)
     for (uint32_t t = 0; t < 3; t++) {
         kernel_page_directory[t] = ((uint32_t)&low_kernel_tables[t]) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
-        
+
         for (uint32_t i = 0; i < ENTRIES_PER_TABLE; i++) {
             uint32_t physical_address = (t * ENTRIES_PER_TABLE + i) * PAGE_SIZE;
-            // Identity map: virtual address matches physical address exactly
+            // Identity map: supervisor-only by default (no PAGE_USER)
             low_kernel_tables[t][i] = physical_address | PAGE_PRESENT | PAGE_WRITE;
         }
     }

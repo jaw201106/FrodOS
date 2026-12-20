@@ -23,7 +23,7 @@ void main(void) {
 
         if (column_pick == 0)      sys_print(" 0 1 0   1 0   0 1 \n");
         else if (column_pick == 1) sys_print("   1   0 1   1 0   \n");
-        else if (column_pick == 2) sys_print(" 0   0   1 0   0 1 \n");
+        else if (column_pick == 2) sys_print(" 0   0   1 0   2 1 \n");
         else                       sys_print("   1 0   0   1   1 \n");
 
         sys_delay(1500000);

@@ -1,8 +1,9 @@
 ; boot.s
 MBOOT_PAGE_ALIGN    equ 1<<0
 MBOOT_MEM_INFO      equ 1<<1
+MBOOT_VIDEO_MODE    equ 1<<2
 MBOOT_HEADER_MAGIC  equ 0x1BADB002
-MBOOT_HEADER_FLAGS  equ MBOOT_PAGE_ALIGN | MBOOT_MEM_INFO
+MBOOT_HEADER_FLAGS  equ MBOOT_PAGE_ALIGN | MBOOT_MEM_INFO | MBOOT_VIDEO_MODE
 MBOOT_CHECKSUM      equ -(MBOOT_HEADER_MAGIC + MBOOT_HEADER_FLAGS)
 
 KERN_DATA_SEL       equ 0x10
@@ -16,6 +17,15 @@ mboot:
     dd  MBOOT_HEADER_FLAGS
     dd  MBOOT_CHECKSUM
 
+    ; Required padding for unused address fields (offsets 12..28)
+    dd  0, 0, 0, 0, 0
+
+    ; Video mode request (offsets 32..44)
+    dd  0       ; 0 = linear graphics framebuffer
+    dd  1024    ; width
+    dd  768     ; height
+    dd  32      ; bits per pixel
+
 section .text
 
 [GLOBAL _start]
@@ -24,6 +34,7 @@ section .text
 [GLOBAL irq0_handler]
 [GLOBAL irq1_handler]
 [GLOBAL exception13_handler]
+[GLOBAL irq12_handler]
 
 [EXTERN kernel_main]
 [EXTERN timer_callback]
@@ -31,6 +42,7 @@ section .text
 [EXTERN gpf_handler_main]
 [EXTERN gp]
 [EXTERN idtp]
+[EXTERN mouse_handler_main]
 
 _start:
     cli
@@ -104,6 +116,29 @@ exception13_handler:
     push ebx
     push eax
     call gpf_handler_main   ; gpf_handler_main(err, eip, cs)
+
+irq12_handler:
+    push ds
+    push es
+    push fs
+    push gs
+    pushad
+    mov ax, KERN_DATA_SEL
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    cld
+    call mouse_handler_main
+    mov al, 0x20
+    out 0xA0, al            ; EOI to Slave PIC (required for IRQ 8..15)
+    out 0x20, al            ; EOI to Master PIC
+    popad
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    iretd
 .halt_loop:
     hlt
     jmp .halt_loop
